@@ -19,15 +19,45 @@ export type StoredEnquiry = EnquiryInput & {
   ip?: string;
 };
 
-const DATA_DIR = path.join(process.cwd(), "data");
-const DATA_FILE = path.join(DATA_DIR, "enquiries.json");
+function getDataFile() {
+  // Vercel/serverless file systems are read-only except /tmp.
+  const base = process.env.VERCEL ? path.join("/tmp", "kaavi-data") : path.join(process.cwd(), "data");
+  return { dir: base, file: path.join(base, "enquiries.json") };
+}
 
-async function ensureStore() {
-  await fs.mkdir(DATA_DIR, { recursive: true });
+async function saveToFile(record: StoredEnquiry): Promise<boolean> {
+  const { dir, file } = getDataFile();
   try {
-    await fs.access(DATA_FILE);
-  } catch {
-    await fs.writeFile(DATA_FILE, "[]", "utf8");
+    await fs.mkdir(dir, { recursive: true });
+    let items: StoredEnquiry[] = [];
+    try {
+      const raw = await fs.readFile(file, "utf8");
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) items = parsed;
+    } catch {
+      // File doesn't exist yet or is unreadable — start fresh.
+      items = [];
+    }
+    items.push(record);
+    await fs.writeFile(file, JSON.stringify(items, null, 2), "utf8");
+    return true;
+  } catch (err) {
+    // File storage is best-effort (e.g. read-only serverless environments).
+    console.error("Local enquiry file save failed:", err);
+    return false;
+  }
+}
+
+async function forwardToWebhook(record: StoredEnquiry, webhook: string): Promise<void> {
+  const res = await fetch(webhook, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(record),
+  });
+
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    throw new Error(`Webhook forwarding failed (${res.status}): ${text.slice(0, 200)}`);
   }
 }
 
@@ -35,8 +65,6 @@ export async function saveEnquiry(
   input: EnquiryInput,
   meta: { ip?: string } = {}
 ): Promise<StoredEnquiry> {
-  await ensureStore();
-
   const record: StoredEnquiry = {
     ...input,
     id: `enq_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
@@ -44,35 +72,14 @@ export async function saveEnquiry(
     ip: meta.ip,
   };
 
-  // Read-modify-write with a simple lockless approach suitable for low-volume enquiries.
-  const raw = await fs.readFile(DATA_FILE, "utf8");
-  let items: StoredEnquiry[] = [];
-  try {
-    const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed)) items = parsed;
-  } catch {
-    // If the file is corrupted, start fresh but keep a backup.
-    const backup = DATA_FILE.replace(/\.json$/, `.corrupt-${Date.now()}.json`);
-    await fs.writeFile(backup, raw, "utf8");
-    items = [];
-  }
+  const webhook = process.env.ENQUIRY_WEBHOOK_URL?.trim();
+  const fileSaved = await saveToFile(record);
 
-  items.push(record);
-  await fs.writeFile(DATA_FILE, JSON.stringify(items, null, 2), "utf8");
-
-  // Optional webhook forwarding (e.g. Zapier/Make/custom CRM). Server-side only.
-  const webhook = process.env.ENQUIRY_WEBHOOK_URL;
   if (webhook) {
-    try {
-      await fetch(webhook, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(record),
-      });
-    } catch (err) {
-      // Do not fail the user submission if the webhook is unreachable.
-      console.error("Enquiry webhook forwarding failed:", err);
-    }
+    // When a webhook is configured (e.g. Gmail via Google Apps Script), deliver it.
+    await forwardToWebhook(record, webhook);
+  } else if (!fileSaved) {
+    throw new Error("No enquiry destination available (file save failed and no webhook configured).");
   }
 
   return record;
